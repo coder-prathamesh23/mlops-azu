@@ -4,7 +4,7 @@ models:
     mode: "on"
     raw_data_asset: "azureml:ECD_data:1"
     training:
-      components_version: 1.0.30
+      components_version: 1.0.52
       components:
         preprocess:
           name: prep_data
@@ -19,7 +19,7 @@ models:
         fabric_workspace_name: 20102ede-397e-4fc6-93f7-97a67b1893d0
         fabric_write_lakehouse_name: 5a7dd588-835c-43e8-bc2d-e5f1d1062142        
     inference:
-      components_version: 1.0.57
+      components_version: 1.0.75
       components:
         preprocess:
           name: inference_preprocess
@@ -34,7 +34,7 @@ models:
         endpoint_name: ecd-batch-endpoint
         deployment_name: ecd-batch-endpoint-deployment-v1    
     observability:
-      components_version: 1.0.32
+      components_version: 1.0.33
       components:
         drift_detection:
           name: drift_detection
@@ -46,4 +46,4 @@ models:
         download_dir: ./model_artifacts
         fabric_read_table_path: incidents_predictions
         fabric_ground_truth_table_path: ground_truth
-        model_version: 102
+        model_version: 149

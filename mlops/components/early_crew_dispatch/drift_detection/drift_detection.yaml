@@ -1,6 +1,6 @@
 $schema: https://azuremlschemas.azureedge.net/latest/commandComponent.schema.json
 
-version: 1.0.32
+version: 1.0.33
 name: drift_detection
 type: command
 

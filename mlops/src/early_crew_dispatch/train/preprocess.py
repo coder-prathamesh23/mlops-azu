@@ -7,24 +7,21 @@ Description:
     incident data using LLM-generated features, and produces a
     consolidated dataset for model training.
 """
-
-# =========================================================
-# Import necessary libraries
-# =========================================================
 import argparse
 import functions
-import sys
-import os
 import random
+import os
 import logging
 import numpy as np
 import pandas as pd
 import networkx as nx
 
-from llm import LLM
-from azure.identity import DefaultAzureCredential
 from azureml.core import Workspace, Run
 from sklearn.metrics import classification_report, confusion_matrix 
+
+# Import shared LLM utilities from local llm module
+# (located in same directory for Azure ML component isolation)
+from llm import LLM
 
 # =========================================================
 # Setup and initialize Logger
@@ -55,14 +52,20 @@ def get_vault_secret(secret_name):
     return secret_value
 
 # Fetch values from Azure Key Vault ---
+# Fetch both regular LLM and Decision model secrets
 vault_endpoint = get_vault_secret("FOUNDRY-ENDPOINT")
-vault_model_id = get_vault_secret("FOUNDRY-DEPLOYMENT-NAME")
+vault_model_id = get_vault_secret("FOUNDRY-MODEL")
+vault_decision_endpoint = get_vault_secret("FOUNDRY-DECISION-ENDPOINT")
+vault_decision_model_id = get_vault_secret("FOUNDRY-DECISION-MODEL")
 vault_api_key  = get_vault_secret("FOUNDRY-API-KEY")
 
+# Default to Decision model endpoints if available, otherwise fall back to regular endpoints
+llm_endpoint = vault_decision_endpoint if vault_decision_endpoint else vault_endpoint
+llm_model_id = vault_decision_model_id if vault_decision_model_id else vault_model_id
 
 # --- 2. Dynamically map them to OS Environment Variables ---
-os.environ["LLM_ENDPOINT"] = vault_endpoint if vault_endpoint else ""
-os.environ["LLM_MODEL_ID"] = vault_model_id if vault_model_id else ""
+os.environ["LLM_ENDPOINT"] = llm_endpoint if llm_endpoint else ""
+os.environ["LLM_MODEL_ID"] = llm_model_id if llm_model_id else ""
 os.environ["LLM_API_KEY"]  = vault_api_key  if vault_api_key  else ""
 
 
@@ -368,30 +371,45 @@ def get_llm_output(args, hist_crews, hist_comments):
             indexed by incident identifier.
     """
 
-    # Load the prompt
-    with open(args.llm_prompt_path, 'r') as prompt_file:
-        formatted_prompt = prompt_file.read()
-
-    # Grab LLM values from key vault
-    llm_endpoint = os.getenv("LLM_ENDPOINT")
-    llm_model_id = os.getenv("LLM_MODEL_ID")
-    llm_api_key = os.getenv("LLM_API_KEY")
-
-    # Initialize an instance of the LLM
-    preprocessing_llm = LLM(
-        prompt=formatted_prompt,
-        endpoint=llm_endpoint,
-        modelid=llm_model_id,
-        api_key=llm_api_key,
-        chunk_size=args.llm_chunk_size,
-        max_requests=args.llm_max_requests,
-        openai_retries=args.llm_openai_retries,
-        temperature=args.llm_temperature,
-        max_completion_tokens=args.llm_max_completion_tokens,
-        top_p=args.llm_top_p,
-        output_token_count_log_path=args.output_token_count_log_path
-    )
-
+    # Initialize LLM based on decision_mode
+    if args.decision_mode:
+        # Decision-1.1 mode: prompt=None to trigger Decision mode
+        logger.info("Initializing LLM in Decision-1.1 mode")
+        
+        preprocessing_llm = LLM(
+            prompt=None,
+            endpoint=os.getenv("LLM_ENDPOINT"),
+            modelid=os.getenv("LLM_MODEL_ID"),
+            api_key=os.getenv("LLM_API_KEY"),
+            chunk_size=args.llm_chunk_size,
+            max_requests=args.llm_max_requests,
+            openai_retries=args.llm_openai_retries,
+            temperature=args.llm_temperature,
+            max_completion_tokens=args.llm_max_completion_tokens,
+            top_p=args.llm_top_p,
+            output_token_count_log_path=args.output_token_count_log_path
+        )
+    else:
+        # OpenAI mode: load prompt file and use standard LLM credentials
+        logger.info("Initializing LLM in OpenAI mode")
+        
+        with open(args.llm_prompt_path, 'r') as prompt_file:
+            formatted_prompt = prompt_file.read()
+        logger.info(f"Loaded prompt from {args.llm_prompt_path}")
+        
+        preprocessing_llm = LLM(
+            prompt=formatted_prompt,
+            endpoint=os.getenv("LLM_ENDPOINT"),
+            modelid=os.getenv("LLM_MODEL_ID"),
+            api_key=os.getenv("LLM_API_KEY"),
+            chunk_size=args.llm_chunk_size,
+            max_requests=args.llm_max_requests,
+            openai_retries=args.llm_openai_retries,
+            temperature=args.llm_temperature,
+            max_completion_tokens=args.llm_max_completion_tokens,
+            top_p=args.llm_top_p,
+            output_token_count_log_path=args.output_token_count_log_path
+        )
 
     preprocessing_llm.analysis(hist_comments, True)
     llm_preds = hist_crews.merge(preprocessing_llm.results.reset_index().set_index(INC_ID), how="left", left_on=INC_ID, right_index=True).set_index(INC_ID)
@@ -461,7 +479,14 @@ def parse_args():
 
     # LLM access arguments
     parser.add_argument("--key_vault_url", type=str, default=None)
-    parser.add_argument("--llm_prompt_path", type=str, default="llm_prompt.txt")
+    
+    # LLM mode selection
+    parser.add_argument("--decision_mode", type=bool, default=True, 
+                        help="Use Decision-1.1 model (True) or standard OpenAI LLM (False)")
+    
+    # Prompt file (only used for non-decision mode)
+    parser.add_argument("--llm_prompt_path", type=str, default="llm_prompt.txt",
+                        help="Path to prompt template (not used when decision_mode=True)")
 
     # Optional LLM arguments
     parser.add_argument("--llm_chunk_size", type=int, default=100)

@@ -1,39 +1,163 @@
-"""
-llm.py
-
-Description:
-    Provides functionality for interacting with a hosted LLM endpoint
-    to analyze outage incident comments and generate structured features.
-    The module supports parallel processing, retry handling, JSON schema
-    validation, token usage tracking, and transformation of LLM responses
-    into tabular datasets for downstream machine learning workflows.
-"""
-
-# =========================================================
-# Import necessary libraries
-# =========================================================
-import json
-import re
 import concurrent.futures
 import threading
 import random
+import json
+import os
+
 import pandas as pd
-import logging
+
 import openai
+# from openai import AzureOpenAI
 from openai import OpenAI
 
-# =========================================================
-# Setting up logger
-# =========================================================
+from typesafe_sdk import Noul, TypeSafeClient
+
+import logging
 logger = logging.getLogger(__name__)
 
 NO_COMMENT = "No comment"
 CONTEXT_PLACEHOLDER = "[[context]]"
 NO_OUTPUT_TOKEN_COUNT_LOGGING = "do_not_log_output_tokens"
 
-FOUNDRY_ENDPOINT_NAME = "FOUNDRY-ENDPOINT" # Base URL for the OpenAI / Azure OpenAI endpoint
-FOUNDRY_MODEL_DEPLOYMENT_NAME = "FOUNDRY-DEPLOYMENT-NAME" # Model deployment identifier
-FOUNDRY_API_KEY = "FOUNDRY-API-KEY" # API key used for authentication
+# Decision-1.1 configuration
+DECISION_PROBABILITY_THRESHOLD = 0.5
+
+
+class DecisionAPIClient:
+    """
+    TypeSafe SDK client for Microsoft Decision-1.1 API.
+    
+    Uses the official typesafe_sdk for type-safe, structured API calls.
+    Decision-1.1 is NOT OpenAI-compatible. It uses a different API structure:
+    - Request format: state (incident description) + questions dict with Noul objects
+    - Response format: Noul objects with probability values (0-1)
+    - Answer types include 'noul' (probability 0-1), 'choice', 'score'
+    
+    Uses API key authentication.
+    """
+    
+    def __init__(self, endpoint: str, model: str, api_key: str, timeout: int = 60):
+        """
+        Initialize Decision API client using TypeSafeClient.
+        
+        Args:
+            endpoint: Base endpoint URL (e.g., https://aif-central-dslz-westus3.services.ai.azure.com/providers/microsoft)
+            model: Model deployment name (e.g., "Decision-1.1")
+            api_key: API key for authentication
+            timeout: Request timeout in seconds
+        """
+        self.endpoint = endpoint.rstrip('/')
+        self.model = model
+        self.api_key = api_key
+        self.timeout = timeout
+        
+        # Initialize TypeSafeClient
+        self.client = TypeSafeClient(
+            api_key=api_key,
+            base_url=endpoint,
+            model=model,
+            timeout=timeout
+        )
+    
+    def _build_questions_dict(self) -> dict:
+        """
+        Build the structured questions dict for Decision-1.1 using Noul objects.
+        
+        Returns:
+            Dictionary of questions with Noul specifications
+        """
+        return {
+            "pole_on_ground": Noul(instructions="Is a pole on the ground (not leaning or unstable, but actually on the ground)?"),
+            "pole_broken_or_snapped": Noul(instructions="Is there a broken or snapped pole?"),
+            "did_vehicle_hit_pole": Noul(instructions="Did a vehicle hit a pole?"),
+            "wire_on_vehicle": Noul(instructions="Is there a wire on a vehicle?"),
+            "make_safe_team_requested": Noul(instructions="Is a 'make safe team' or emergency safety team requested?"),
+            "911_call": Noul(instructions="Did this call originate from 911?"),
+            "intersection_blocked": Noul(instructions="Is a road, street or intersection blocked? This must be by a heavy object, such as a tree or pole."),
+            "multiple_damage_points": Noul(instructions="Are there multiple damage points?"),
+            "outage": Noul(instructions="Is there an outage?"),
+            "pred_crew_needed": Noul(instructions="Determine whether a situation is severe enough to require a foreign crew to be dispatched. In most cases, the answer will be False -- PSE can send out a single serviceman to fix the issue. Foreign crews are only required when the work is significant enough for several individuals, or the materials required are too much for a single worker. In other words, be very conservative with answering True, as the crews are a very limited resource. *Non Outages do NOT need a crew!* IMPORTANT NOTES: Any secondary issues usually do not need crews, unless there is a broken pole or damaged transformer. Burning odors also do not need crews as they are usually handled by PSE workers. Any 911 call with road blocked typically means a crew is needed. If a transformer \"blows\", that does not mean a crew is needed. Do not call for a crew unless there is clearly a damaged transformer.")
+        }
+    
+    def _convert_probability_to_boolean(self, probability: float) -> bool:
+        """
+        Convert Decision-1.1 probability (0-1) to boolean using threshold.
+        
+        Args:
+            probability: Probability value from Decision API (0.0 to 1.0)
+            
+        Returns:
+            True if probability >= DECISION_PROBABILITY_THRESHOLD, False otherwise
+        """
+        return probability >= DECISION_PROBABILITY_THRESHOLD
+    
+    def call_decision_api(self, incident_comment: str) -> dict:
+        """
+        Call Decision-1.1 API with incident comment using TypeSafeClient.
+        
+        Args:
+            incident_comment: The incident description to analyze
+            
+        Returns:
+            Dictionary with boolean values for each decision question
+            
+        Raises:
+            ValueError: If API call fails or response is invalid
+        """
+        try:
+            logger.debug(f"Calling Decision API with incident comment: {incident_comment[:100]}...")
+            
+            # Build questions using Noul objects
+            questions = self._build_questions_dict()
+            
+            # Call system_one with structured questions
+            response = self.client.system_one(
+                state=incident_comment,
+                questions=questions
+            )
+            
+            # Parse response - extract noul probabilities and convert to booleans
+            parsed_answers = {}
+            if hasattr(response, 'nouls'):
+                for question_key, noul_response in response.nouls.items():
+                    if hasattr(noul_response, 'noul'):
+                        probability = float(noul_response.noul)
+                        parsed_answers[question_key] = self._convert_probability_to_boolean(probability)
+                        logger.debug(f"{question_key}: {probability:.2f} → {parsed_answers[question_key]}")
+                    else:
+                        logger.warning(f"Unexpected noul response format for {question_key}: {noul_response}")
+                        parsed_answers[question_key] = False
+            else:
+                logger.error(f"Decision API response missing 'nouls' attribute: {response}")
+                raise ValueError("Decision API response missing 'nouls' attribute")
+            
+            logger.debug(f"Decision API analysis complete: {parsed_answers}")
+            return parsed_answers
+            
+        except ValueError as e:
+            logger.error(f"Decision API error: {e}")
+            raise
+        except Exception as e:
+            logger.error(f"Unexpected error calling Decision API: {e}")
+            raise ValueError(f"Decision API call failed: {e}")
+
+
+# No comment edge case result
+NO_COMMENT_RESULT = {
+    "pred_crew_needed": False,
+    "pred_crew_explanation": "No usable incident comment was provided.",
+    "llm": {
+        "pole_on_ground": False,
+        "pole_broken_or_snapped": False,
+        "did_vehicle_hit_pole": False,
+        "wire_on_vehicle": False,
+        "make_safe_team_requested": False,
+        "911_call": False,
+        "intersection_blocked": False,
+        "multiple_damage_points": False,
+        "outage": False,
+    },
+}
 
 
 # Defining the JSON output
@@ -55,11 +179,12 @@ JSON_OUTPUT_FORMAT = {
                         "make_safe_team_requested": {"type": "boolean"},
                         "911_call":                 {"type": "boolean"},
                         "intersection_blocked":     {"type": "boolean"},
-                        "multiple_damage_points":   {"type": "boolean"}
+                        "multiple_damage_points":   {"type": "boolean"},
+                        "outage":                   {"type": "boolean"}
                     },
                     "required": [
                         "pole_on_ground", "pole_broken_or_snapped", "did_vehicle_hit_pole", "wire_on_vehicle", 
-                        "make_safe_team_requested", "911_call", "intersection_blocked", "multiple_damage_points"],
+                        "make_safe_team_requested", "911_call", "intersection_blocked", "multiple_damage_points", "outage"],
                     "additionalProperties": False
                 },
                 "pred_crew_explanation": {"type": "string"}
@@ -74,60 +199,43 @@ JSON_OUTPUT_FORMAT = {
 
 class LLM:
     def __init__(
-        self, prompt: str, endpoint: str, modelid: str, api_key: str, chunk_size: int = 100, max_requests = 10, openai_retries = 7,
-        temperature: float = 0.0, max_completion_tokens: int = 300, top_p: float = 1.0, output_token_count_log_path: str = NO_OUTPUT_TOKEN_COUNT_LOGGING
-        ):
+        self, 
+        prompt: str, 
+        endpoint: str, 
+        modelid: str, 
+        api_key: str, 
+        chunk_size: int = 100, 
+        max_requests = 10, 
+        openai_retries = 7,
+        temperature: float = 0.0, 
+        max_completion_tokens: int = 300, 
+        top_p: float = 1.0, 
+        output_token_count_log_path: str = NO_OUTPUT_TOKEN_COUNT_LOGGING
+    ):
+        """
+        Constructor for the LLM class.
         
+        Supports two modes, determined by which parameters are provided:
+        - OpenAI mode: When prompt, endpoint, modelid, and api_key are all provided
+        - Decision mode: When endpoint and api_key are provided but prompt is None
+        
+        Args:
+            prompt: Prompt template for OpenAI mode (None for Decision mode)
+            endpoint: API endpoint (OpenAI endpoint or Decision-1.1 Foundry endpoint)
+            modelid: Model ID (OpenAI model ID or Decision-1.1 deployment name)
+            api_key: API key for authentication
+            chunk_size: Batch size for multithreading (default: 100)
+            max_requests: Max retry attempts (default: 10)
+            openai_retries: OpenAI client retry attempts (default: 7)
+            temperature: Temperature parameter (default: 0.0)
+            max_completion_tokens: Max tokens for responses (default: 300)
+            top_p: Top-p sampling parameter (default: 1.0)
+            output_token_count_log_path: Optional path to log output tokens
         """
-        Description:
-            Initializes an LLM client and configures parameters used for
-            processing incident comments. Supports configurable retry policies,
-            token tracking, and response generation settings.
-
-        Input:
-            prompt (str):
-                Prompt template used to guide the LLM response.
-
-            endpoint (str):
-                Base URL of the LLM endpoint.
-
-            modelid (str):
-                Identifier of the deployed model to query.
-
-            api_key (str):
-                API key used for authentication.
-
-            chunk_size (int):
-                Number of records processed in a batch.
-
-            max_requests (int):
-                Maximum number of request resubmissions after rate-limit
-                failures.
-
-            openai_retries (int):
-                Number of retry attempts performed by the OpenAI client for
-                a single request.
-
-            temperature (float):
-                Sampling temperature used for response generation.
-
-            max_completion_tokens (int):
-                Maximum number of tokens allowed in generated responses.
-
-            top_p (float):
-                Nucleus sampling parameter used during generation.
-
-            output_token_count_log_path (str):
-                File path used to store completion token counts. If disabled,
-                token usage is not recorded.
-
-        Output:
-            None.
-            Initializes the LLM client and associated runtime state.
-        """
-        self.endpoint= endpoint
         self.prompt = prompt
+        self.endpoint = endpoint
         self.modelid = modelid
+        self.api_key = api_key
         self.chunk_size = chunk_size
         self.max_requests = max_requests
         self.openai_retries = openai_retries
@@ -135,44 +243,60 @@ class LLM:
         self.max_completion_tokens = max_completion_tokens
         self.top_p = top_p
         self.output_token_count_log_path = output_token_count_log_path
-        self.api_key = api_key
-
+        self.thread_lock = threading.Lock()
+        self.results = pd.DataFrame()
+        
         # Clear output token path if a file path was passed in
         if self.output_token_count_log_path != NO_OUTPUT_TOKEN_COUNT_LOGGING:
             self.output_token_counts = []
             logger.info(f"Storing output token counts from LLM responses to {self.output_token_count_log_path}")
 
-        if not api_key:
-            raise ValueError("API key is missing or empty")
+        # Determine mode based on parameters
+        if prompt is None:
+            # Decision-1.1 mode: prompt is None, use endpoint and api_key
+            logger.info("Initializing LLM in Decision-1.1 mode")
+            
+            if not endpoint:
+                raise ValueError("endpoint is required")
+            if not api_key:
+                raise ValueError("api_key is required")
+            
+            # Initialize Decision client with API key using TypeSafeClient SDK
+            self.decision_client = DecisionAPIClient(
+                endpoint=endpoint,
+                model=modelid,
+                api_key=api_key
+            )
+            self.client = None
+        else:
+            # OpenAI mode: standard LLM with prompt
+            logger.info("Initializing LLM in OpenAI mode")
+            
+            if not api_key:
+                raise ValueError("api_key is required for OpenAI mode")
+            if not endpoint:
+                raise ValueError("endpoint is required for OpenAI mode")
+            
+            self.client = OpenAI(
+                api_key=api_key,
+                base_url=endpoint,
+                max_retries=self.openai_retries
+            )
+            self.decision_client = None
 
-        if not endpoint:
-            raise ValueError("Endpoint is missing")
-
-        self.client = OpenAI(
-            api_key=api_key,
-            base_url=endpoint,
-            max_retries=self.openai_retries
-        )
-
-        self.thread_lock = threading.Lock()  # Currently only used with output token logging, but may be useful elsewhere
-
-        self.results = pd.DataFrame()
-
-    def get_llm_response_content(self, context:str):
+    def _get_openai_response(self, context: str) -> str:
         """
-        Description:
-            Submits a prompt and incident context to the configured LLM and
-            retrieves the generated JSON response.
-
-        Input:
-            context (str):
-                Incident comment or text context to be analyzed by the LLM.
-
-        Output:
-            str:
-                JSON-formatted response returned by the LLM.
+        Query OpenAI API for incident analysis.
+        
+        Args:
+            context: Incident comment/description
+            
+        Returns:
+            JSON string with incident analysis results
+            
+        Raises:
+            Exception: If OpenAI API call fails
         """
-
         # Reformat to add the context
         model_prompt = self.prompt.replace(CONTEXT_PLACEHOLDER, context)
 
@@ -196,40 +320,108 @@ class LLM:
             logger.info("LLM Call Failed.")
             logger.info(f"ENDPOINT: {self.endpoint}")
             logger.info(f"MODEL ID: {self.modelid}")
-            # logger.info(f"KEY PRESENT: {self.api_key}")
-            # logger.error(f"LLM call failed | endpoint={self.client.azure_endpoint} model={self.modelid}")
             logger.error(f"ERROR: {e}")
             raise
-
-        # input_tokens = completion.usage.prompt_tokens
 
         # If storing the output token counts, append them to the exist list
         if self.output_token_count_log_path != NO_OUTPUT_TOKEN_COUNT_LOGGING:
             output_tokens = completion.usage.completion_tokens
             with self.thread_lock:
                 self.output_token_counts.append(output_tokens)
+        
         return completion.choices[0].message.content
+
+    def _get_decision_response(self, context: str) -> str:
+        """
+        Query Decision-1.1 API for incident analysis.
+        
+        Args:
+            context: Incident comment/description
+            
+        Returns:
+            JSON string with incident analysis results
+            
+        Raises:
+            ValueError: If Decision API call fails or response is invalid
+        """
+        try:
+            # Call Decision API
+            decision_results = self.decision_client.call_decision_api(context)
+            
+            # Convert to JSON response format
+            json_response = self.convert_decision_to_json_response(
+                decision_results,
+                explanation=""
+            )
+            
+            logger.debug(f"Decision API analysis complete: crew_needed={decision_results}")
+            return json_response
+            
+        except ValueError as e:
+            logger.error(f"Decision API error: {e}")
+            raise
+        except Exception as e:
+            logger.error(f"Unexpected error in Decision API call: {e}")
+            raise ValueError(f"Decision API call failed: {e}")
+
+    def get_llm_response_content(self, context: str) -> str:
+        """
+        Query the LLM for incident analysis (routes to Decision or OpenAI based on mode).
+        
+        Args:
+            context: Incident comment/description
+            
+        Returns:
+            JSON string with incident analysis results
+            
+        Raises:
+            Exception: If API call fails
+        """
+        if self.decision_client is not None:
+            return self._get_decision_response(context)
+        else:
+            return self._get_openai_response(context)
+
+    def convert_decision_to_json_response(self, decision_results: dict, explanation: str = "") -> str:
+        """
+        Convert Decision-1.1 API results to JSON format matching the expected LLM output.
+        
+        Args:
+            decision_results: Dictionary from DecisionAPIClient with boolean values
+            explanation: Optional explanation for why crew is/isn't needed
+            
+        Returns:
+            JSON string in the format expected by populate_results()
+            
+        Note:
+            Uses pred_crew_needed directly from Decision API (the model's reasoning).
+            Falls back to False if pred_crew_needed not in results.
+        """
+        # Use Decision API's crew decision directly (the model's reasoning)
+        crew_needed = decision_results.get("pred_crew_needed", False)
+        
+        response_dict = {
+            "pred_crew_needed": crew_needed,
+            "pred_crew_explanation": explanation or ("Crew needed due to incident severity" if crew_needed else "Single serviceman sufficient"),
+            "llm": {
+                "pole_on_ground": decision_results.get("pole_on_ground", False),
+                "pole_broken_or_snapped": decision_results.get("pole_broken_or_snapped", False),
+                "did_vehicle_hit_pole": decision_results.get("did_vehicle_hit_pole", False),
+                "wire_on_vehicle": decision_results.get("wire_on_vehicle", False),
+                "make_safe_team_requested": decision_results.get("make_safe_team_requested", False),
+                "911_call": decision_results.get("911_call", False),
+                "intersection_blocked": decision_results.get("intersection_blocked", False),
+                "multiple_damage_points": decision_results.get("multiple_damage_points", False),
+                "outage": decision_results.get("outage", False),
+            }
+        }
+        
+        return json.dumps(response_dict)
 
     def prompt_llm(self, text_col: pd.Series, index: int = 0) -> str:
         """
-        Description:
-            Extracts a text value from the specified position in a pandas
-            Series and submits it to the LLM. Includes retry handling for
-            rate limiting and transient request failures.
-
-        Input:
-            text_col (pd.Series):
-                Series containing incident comments or textual input data.
-
-            index (int):
-                Position of the text entry to process.
-
-        Output:
-            str:
-                JSON-formatted LLM response or a predefined value indicating
-                that no comment was available for analysis.
+        Description: Takes in a DataFrame, extracts a text value, and makes a call to an LLM.
         """
-
         assert isinstance(text_col, pd.Series), "Error: not right datatype"
 
         text = str(text_col.iloc[index]).lstrip()
@@ -264,32 +456,9 @@ class LLM:
     def multi_thread(
         self, function, series: pd.Series, chunk_size: int, start_index: int = 0
     ):
-        
         """
-        Description:
-            Executes a supplied function concurrently across a subset of
-            records using a thread pool, allowing multiple LLM requests to
-            run in parallel.
-
-        Input:
-            function (callable):
-                Function to execute for each record.
-
-            series (pd.Series):
-                Collection of text values to process.
-
-            chunk_size (int):
-                Number of records to process in the current batch.
-
-            start_index (int):
-                Starting index within the series.
-
-        Output:
-            list:
-                List of tuples containing record indices and corresponding
-                function results.
+        Description: Multithreads the prompt_llm function.
         """
-
         # Define the argument
         end_index = start_index + chunk_size
         if end_index > len(series):  # set limit on function
@@ -307,95 +476,111 @@ class LLM:
 
         return results
 
+
     def populate_results(self, results: list):
+
         """
-        Description:
-            Parses, validates, and normalizes JSON responses returned by the
-            LLM. Structured fields are extracted and merged into a pandas
-            DataFrame suitable for downstream analysis and model training.
-
-        Input:
-            results (list):
-                List of JSON response strings returned by the LLM.
-
-        Output:
-            pd.DataFrame:
-                DataFrame containing normalized LLM-generated features and
-                metadata indexed by incident identifier.
+        Populate the result DataFrame and normalize the LLM JSON output.
+        Empty comments are assigned a complete default response so that
+        all expected LLM feature columns exist, even when an entire batch
+        contains no usable comments.
         """
 
+        import copy
+        import json
         llm_extract = []
-        for r in results:
-            if r != NO_COMMENT:
-                try:
-                    data = json.loads(r)
 
-                except json.JSONDecodeError as e:
-                    # If all keys present, then the JSON is valid but incomplete, so close the explanation and JSON string and log this
-                    try:
-                        fixed_response = r + "\"}"
-                        data = json.loads(fixed_response)
-                        logger.warning(f"Fixed incomplete JSON response (token limit of {self.max_completion_tokens} was too low). Explanation may be cutoff.\nFull JSONDecodeError text:\n{e}")
-                    
-                    # TODO could implement additional logic for handling incomplete boolean data
-                    except json.JSONDecodeError as e:
-                        error_text = f"The JSON response is incomplete and missing fields. Please raise the 'max_compmletions_tokens' variable.\nResponse: {r}:\nFull JSONDecodeError text:\n{e}"
-                        logger.error(error_text)
-                        raise Exception(error_text)
-                        
-                except Exception as e:
-                    logger.error(e)
-                    raise
+        for response in results:
+            # Empty-comment response
+            if response == NO_COMMENT:
+                data = copy.deepcopy(NO_COMMENT_RESULT)
+            # Support a dictionary if prompt_llm is changed later to
+            # return parsed structured output directly.
+            elif isinstance(response, dict):
+                data = response
+
+            # Normal LLM response
             else:
-                data = r
+                try:
+                    data = json.loads(response)
+                except json.JSONDecodeError as original_error:
+                    # Retain the existing recovery attempt for responses
+                    # truncated near the end of the explanation.
+                    try:
+                        fixed_response = response + "\"}"
+                        data = json.loads(fixed_response)
+                        logger.warning(
+                            "Fixed incomplete JSON response. The explanation "
+                            "may have been truncated because the completion-token "
+                            "limit is %s. Original error: %s",
+                            self.max_completion_tokens,
+                            original_error,
+                        )
+                    except json.JSONDecodeError as final_error:
+                        logger.error(
+                            "The LLM response contains incomplete or invalid JSON. "
+                            "Response: %r",
+                            response,
+                            exc_info=True,
+                        )
+
+                        raise ValueError(
+                            "The LLM response is incomplete or invalid. "
+                            "Consider increasing max_completion_tokens."
+                        ) from final_error
             llm_extract.append(data)
-        
-        return pd.concat([
+        normalized_results = pd.json_normalize(llm_extract)
+
+        expected_llm_columns = [
+            "pred_crew_needed",
+            "pred_crew_explanation",
+            "llm.pole_on_ground",
+            "llm.pole_broken_or_snapped",
+            "llm.did_vehicle_hit_pole",
+            "llm.wire_on_vehicle",
+            "llm.make_safe_team_requested",
+            "llm.911_call",
+            "llm.intersection_blocked",
+            "llm.multiple_damage_points",
+        ]
+
+        missing_columns = [
+            column
+            for column in expected_llm_columns
+            if column not in normalized_results.columns
+        ]
+
+        if missing_columns:
+            raise ValueError(
+                "Normalized LLM results are missing expected columns: "
+                f"{missing_columns}. Returned columns: "
+                f"{normalized_results.columns.tolist()}"
+            )
+
+        return (
+            pd.concat(
+                [
                     self.results.reset_index(),
-                    pd.json_normalize(llm_extract)
-                  ], axis=1
-                 ).set_index("incidentuid")
+                    normalized_results.reset_index(drop=True),
+                ],
+                axis=1,
+            )
+            .set_index("incidentuid")
+        )
+
 
     def retrieve(self):
         """
-        Description:
-            Placeholder method intended for retrieving previously generated
-            LLM results from a persistent store. Currently not implemented.
-
-        Input:
-            None.
-
-        Output:
-            list:
-                Empty list placeholder until retrieval functionality is
-                implemented.
+        Description: Retrieves an existing set of results from the LLM
+        TODO: this is not yet setup, and is a placeholder if functionality is desired later.
         """
-
         return []
 
     def analysis(self, call_comments: pd.Series, new: bool = True) -> pd.Series:
         """
-        Description:
-            Performs end-to-end LLM analysis on outage incident comments.
-            Comments are processed in batches, submitted to the LLM,
-            transformed into structured features, and stored in a results
-            DataFrame.
-
-        Input:
-            call_comments (pd.Series):
-                Collection of incident comments to analyze.
-
-            new (bool):
-                Indicates whether new LLM analysis should be performed.
-                If False, existing results are retrieved through the
-                retrieve() method.
-
-        Output:
-            pd.DataFrame:
-                Dataset containing structured LLM-generated features,
-                predictions, explanations, and associated metadata.
+        Description: Performs primary LLM analysis using a given system prompt.
+        Returns a thorough dataset with extracted features from the comments.
         """
-
         if not new:
             return self.retrieve()  # TODO does nothing right now
         else:

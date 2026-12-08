@@ -119,7 +119,7 @@ stages:
               workspace_name: mlw-dev-dslz-westus3
               component_root: mlops
               env_name: early_crew_dispatch-env
-              env_version: 5.13
+              env_version: 5.14
               env_path: mlops/environment/early_crew_dispatch/environment.yml
               azure_service_connection: pse-mlops-sc-dev
 
@@ -172,7 +172,7 @@ stages:
               workspace_name: mlw-qa-dslz-westus3
               component_root: mlops
               env_name: early_crew_dispatch-env
-              env_version: 5.13
+              env_version: 5.14
               env_path: mlops/environment/early_crew_dispatch/environment.yml
               azure_service_connection: pse-mlops-sc-qa
 
@@ -247,7 +247,7 @@ stages:
               workspace_name: mlw-prod-dslz-westus3
               component_root: mlops
               env_name: early_crew_dispatch-env
-              env_version: 5.13
+              env_version: 5.14
               env_path: mlops/environment/early_crew_dispatch/environment.yml
               azure_service_connection: pse-mlops-sc_prod
 
