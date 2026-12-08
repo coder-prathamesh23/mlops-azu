@@ -4,7 +4,7 @@ models:
     mode: "on"
     raw_data_asset: "azureml:ECD_data:1"
     training:
-      components_version: 1.0.30
+      components_version: 1.0.41
       components:
         preprocess:
           name: prep_data
@@ -19,7 +19,7 @@ models:
         fabric_workspace_name: 20102ede-397e-4fc6-93f7-97a67b1893d0
         fabric_write_lakehouse_name: 5a7dd588-835c-43e8-bc2d-e5f1d1062142        
     inference:
-      components_version: 1.0.57
+      components_version: 1.0.66
       components:
         preprocess:
           name: inference_preprocess

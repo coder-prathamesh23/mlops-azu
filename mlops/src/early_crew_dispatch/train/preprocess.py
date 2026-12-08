@@ -7,24 +7,22 @@ Description:
     incident data using LLM-generated features, and produces a
     consolidated dataset for model training.
 """
-
-# =========================================================
-# Import necessary libraries
-# =========================================================
 import argparse
 import functions
-import sys
-import os
 import random
+import os
 import logging
 import numpy as np
 import pandas as pd
 import networkx as nx
 
-from llm import LLM
 from azure.identity import DefaultAzureCredential
 from azureml.core import Workspace, Run
 from sklearn.metrics import classification_report, confusion_matrix 
+
+# Import shared LLM utilities from local llm module
+# (located in same directory for Azure ML component isolation)
+from llm import LLM
 
 # =========================================================
 # Setup and initialize Logger
@@ -368,29 +366,59 @@ def get_llm_output(args, hist_crews, hist_comments):
             indexed by incident identifier.
     """
 
-    # Load the prompt
-    with open(args.llm_prompt_path, 'r') as prompt_file:
-        formatted_prompt = prompt_file.read()
-
-    # Grab LLM values from key vault
-    llm_endpoint = os.getenv("LLM_ENDPOINT")
-    llm_model_id = os.getenv("LLM_MODEL_ID")
-    llm_api_key = os.getenv("LLM_API_KEY")
-
-    # Initialize an instance of the LLM
-    preprocessing_llm = LLM(
-        prompt=formatted_prompt,
-        endpoint=llm_endpoint,
-        modelid=llm_model_id,
-        api_key=llm_api_key,
-        chunk_size=args.llm_chunk_size,
-        max_requests=args.llm_max_requests,
-        openai_retries=args.llm_openai_retries,
-        temperature=args.llm_temperature,
-        max_completion_tokens=args.llm_max_completion_tokens,
-        top_p=args.llm_top_p,
-        output_token_count_log_path=args.output_token_count_log_path
-    )
+    # Initialize LLM based on decision_mode
+    if args.decision_mode:
+        # Decision-1.1 mode: Get Bearer token using Azure Identity
+        logger.info("Initializing LLM in Decision-1.1 mode")
+        
+        try:
+            # Get Bearer token for Decision-1.1 API
+            # Decision-1.1 uses https://ai.azure.com as the audience scope
+            credential = DefaultAzureCredential()
+            access_token = credential.get_token("https://ai.azure.com/.default").token
+            logger.debug("Successfully obtained Bearer token for Decision API")
+        except Exception as e:
+            logger.error(f"Failed to obtain Bearer token: {e}")
+            raise ValueError(f"Cannot authenticate with Decision API: {e}")
+        
+        preprocessing_llm = LLM(
+            prompt=None,
+            endpoint=None,
+            modelid=None,
+            api_key=None,
+            chunk_size=args.llm_chunk_size,
+            max_requests=args.llm_max_requests,
+            openai_retries=args.llm_openai_retries,
+            temperature=args.llm_temperature,
+            max_completion_tokens=args.llm_max_completion_tokens,
+            top_p=args.llm_top_p,
+            output_token_count_log_path=args.output_token_count_log_path,
+            decision_mode=True,
+            decision_endpoint=os.getenv("LLM_ENDPOINT"),
+            decision_access_token=access_token
+        )
+    else:
+        # OpenAI mode: load prompt file and use standard LLM credentials
+        logger.info("Initializing LLM in OpenAI mode")
+        
+        with open(args.llm_prompt_path, 'r') as prompt_file:
+            formatted_prompt = prompt_file.read()
+        logger.info(f"Loaded prompt from {args.llm_prompt_path}")
+        
+        preprocessing_llm = LLM(
+            prompt=formatted_prompt,
+            endpoint=os.getenv("LLM_ENDPOINT"),
+            modelid=os.getenv("LLM_MODEL_ID"),
+            api_key=os.getenv("LLM_API_KEY"),
+            chunk_size=args.llm_chunk_size,
+            max_requests=args.llm_max_requests,
+            openai_retries=args.llm_openai_retries,
+            temperature=args.llm_temperature,
+            max_completion_tokens=args.llm_max_completion_tokens,
+            top_p=args.llm_top_p,
+            output_token_count_log_path=args.output_token_count_log_path,
+            decision_mode=False
+        )
 
 
     preprocessing_llm.analysis(hist_comments, True)
@@ -461,7 +489,14 @@ def parse_args():
 
     # LLM access arguments
     parser.add_argument("--key_vault_url", type=str, default=None)
-    parser.add_argument("--llm_prompt_path", type=str, default="llm_prompt.txt")
+    
+    # LLM mode selection
+    parser.add_argument("--decision_mode", type=bool, default=True, 
+                        help="Use Decision-1.1 model (True) or standard OpenAI LLM (False)")
+    
+    # Prompt file (only used for non-decision mode)
+    parser.add_argument("--llm_prompt_path", type=str, default="llm_prompt.txt",
+                        help="Path to prompt template (not used when decision_mode=True)")
 
     # Optional LLM arguments
     parser.add_argument("--llm_chunk_size", type=int, default=100)

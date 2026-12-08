@@ -7,25 +7,22 @@ Description:
     using LLM-generated features, standardizes model input data types,
     and produces a model-ready dataset for batch scoring.
 """
-# =========================================================
-# Import necessary libraries
-# =========================================================
 import argparse
 import io
 import json
-import llm
 import logging
-import os
-import sys
-import traceback
 import pandas as pd
 import numpy as np
 import polars as pl
 from polars_deltalake import scan_delta
 
-from azure.identity import ClientSecretCredential
+from azure.identity import ClientSecretCredential, DefaultAzureCredential
 from azure.storage.filedatalake import DataLakeServiceClient
 from azureml.core import Workspace, Run
+
+# Import shared LLM utilities from local llm module
+# (located in same directory for Azure ML component isolation)
+import llm
 
 # =========================================================
 # Setting up logger
@@ -185,6 +182,11 @@ def preprocess_data(incidents):
         prior to inference. This includes datetime handling,
         status filtering, outage filtering, column standardization,
         and incident identifier preparation.
+        Naive timeofchange values represent America/Los_Angeles
+        wall-clock time; aware values retain their represented instant.
+        Missing, malformed, and ambiguous/nonexistent DST timestamps
+        are logged and excluded before the timezone-aware Pacific
+        lookback filter, which measures one elapsed hour across DST.
 
     Input:
         incidents (pd.DataFrame):
@@ -194,55 +196,92 @@ def preprocess_data(incidents):
         pd.DataFrame:
             Filtered and standardized incident dataset indexed
             by incident identifier.
+
+    Raises:
+        ValueError:
+            Nonempty input contains no usable timeofchange values.
     """
-    
-    incidents['timeofchange'] = pd.to_datetime(incidents['timeofchange'], errors='coerce', utc=True)
-   
-    logger.info(f"Filtering down to: {len(incidents)}")
+    # --- 1. Parse source timestamps without assigning a timezone -----------------
+    local_timezone = 'America/Los_Angeles'
+    raw_time = incidents['timeofchange']
+    if pd.api.types.is_datetime64_any_dtype(raw_time):
+        parsed_time = raw_time
+    else:
+        # Preserve per-value offsets without mixed-timezone batch inference.
+        parsed_time = raw_time.map(
+            lambda value: pd.to_datetime(value, format='mixed', errors='coerce')
+        )
 
-    # Drop bad rows
-    incidents = incidents.dropna(
-        subset=['timeofchange'],
-        how='any'
-    )
-
-    logger.info(f"after filtering  nas: {len(incidents)}")
- 
-    # Filtering for the last hour
-    # --- Normalize timeofchange to UTC -------------------------------------------
-    time_col = incidents['timeofchange']
-
-    if isinstance(time_col.dtype, pd.DatetimeTZDtype):
-        # Already offset-aware (the normal case for this feed): just normalize.
-        incidents['timeofchange'] = time_col.dt.tz_convert('UTC')
-    elif pd.api.types.is_datetime64_any_dtype(time_col):
-        # Truly naive. Treat as Pacific wall-clock, but make DST edges visible.
-        incidents['timeofchange'] = (
-            time_col.dt.tz_localize('America/Los_Angeles',
-                                    ambiguous='NaT',
-                                    nonexistent='shift_forward')
-                    .dt.tz_convert('UTC')
+    # --- 2. Normalize naive and aware values to timezone-aware Pacific time ------
+    if isinstance(parsed_time.dtype, pd.DatetimeTZDtype):
+        normalized_time = parsed_time.dt.tz_convert(local_timezone)
+    elif pd.api.types.is_datetime64_any_dtype(parsed_time):
+        normalized_time = (
+            parsed_time.dt.tz_localize(
+                local_timezone, ambiguous='NaT', nonexistent='NaT'
+            )
         )
     else:
-        # Strings, possibly with mixed -07:00 / -08:00 offsets.
-        incidents['timeofchange'] = pd.to_datetime(time_col, utc=True, errors='coerce')
+        # Mixed naive/aware values must not assign UTC to Pacific wall clocks.
+        naive = parsed_time.map(
+            lambda value: pd.notna(value) and value.tzinfo is None
+        )
+        normalized_time = pd.to_datetime(
+            parsed_time.where(~naive), utc=True
+        ).dt.tz_convert(local_timezone).copy()
+        normalized_time.loc[naive] = (
+            pd.to_datetime(parsed_time.loc[naive]).dt.tz_localize(
+                local_timezone, ambiguous='NaT', nonexistent='NaT'
+            )
+        )
 
-    unparsed = incidents['timeofchange'].isna().sum()
-    if unparsed:
-        logger.warning(f"{unparsed} rows have no usable timeofchange and will drop out")
+    # --- 3. Report timestamp failures before excluding unusable rows -------------
+    missing_count = int(raw_time.isna().sum())
+    parse_failed = int((raw_time.notna() & parsed_time.isna()).sum())
+    localization_failed = int((parsed_time.notna() & normalized_time.isna()).sum())
+    usable_count = int(normalized_time.notna().sum())
+    logger.info(
+        "timeofchange normalization: rows=%d source_dtype=%s "
+        "naive_timezone=America/Los_Angeles "
+        "target_timezone=America/Los_Angeles parser=mixed "
+        "missing=%d parse_failed=%d dst_localization_failed=%d usable=%d",
+        len(incidents), raw_time.dtype, missing_count, parse_failed,
+        localization_failed, usable_count,
+    )
+    if missing_count or parse_failed or localization_failed:
+        logger.warning(
+            "Excluding unusable timeofchange values: missing=%d parse_failed=%d "
+            "dst_localization_failed=%d",
+            missing_count, parse_failed, localization_failed,
+        )
+    if len(incidents) and not usable_count:
+        logger.error(
+            "No usable timeofchange values in nonempty input: rows=%d",
+            len(incidents),
+        )
+        raise ValueError("No usable timeofchange values after normalization")
 
-    logger.info(f"Rows before filtering time and columns: {len(incidents)}")
+    incidents = incidents.copy()
+    incidents['timeofchange'] = normalized_time
+    incidents = incidents.dropna(subset=['timeofchange'])
 
-    # --- Build the filter --------------------------------------------------------
+    # --- 4. Filter to the last elapsed hour in Pacific time -----------------------
     LOOKBACK = pd.Timedelta(hours=1)
 
-    now_utc = pd.Timestamp.now(tz='UTC')
-    cutoff_utc = now_utc - LOOKBACK
+    now_local = pd.Timestamp.now(tz=local_timezone)
+    cutoff_local = now_local - LOOKBACK
 
-    mask = incidents['timeofchange'] >= cutoff_utc
+    mask = incidents['timeofchange'] >= cutoff_local
+    logger.info(
+        "timeofchange filter: now_local=%s cutoff_local=%s min_local=%s max_local=%s "
+        "retained=%d rejected=%d",
+        now_local, cutoff_local, incidents['timeofchange'].min(),
+        incidents['timeofchange'].max(), int(mask.sum()),
+        len(incidents) - int(mask.sum()),
+    )
     logger.info(f"after time filter ({LOOKBACK}): {int(mask.sum())}")
 
-    # Add further conditions here:
+    # --- 5. Restrict to eligible incident and outage statuses ---------------------
     mask &= incidents['status_value'].isin(['New', 'Dispatched'])
     logger.info(f"after status_value: {int(mask.sum())}")
 
@@ -256,6 +295,7 @@ def preprocess_data(incidents):
 
     logger.info(f"Rows after filtering: {len(inc)}")
 
+    # --- 6. Standardize output columns and set the incident identifier index -----
     drop_cols = [
     	'incidenthazards_mrid', 
         'outagerecord_psrtype', 
@@ -391,20 +431,29 @@ def call_llm(inc):
     """
 
     # =========================================================
-    # Load LLM prompt template
+    # Initialize LLM client in Decision-1.1 mode
     # =========================================================
-    formatted_prompt = ''
-    with open('llm_prompt.txt', 'r') as prompt_file:
-        formatted_prompt = prompt_file.read()
+    # Decision-1.1 uses structured API with Bearer token auth
+    # Get Bearer token using Azure Identity
+    logger.info("Initializing LLM in Decision-1.1 mode")
     
-    # =========================================================
-    # Initialize LLM client
-    # =========================================================
+    try:
+        credential = DefaultAzureCredential()
+        # Decision-1.1 uses https://ai.azure.com as the audience scope
+        access_token = credential.get_token("https://ai.azure.com/.default").token
+        logger.debug("Successfully obtained Bearer token for Decision API")
+    except Exception as e:
+        logger.error(f"Failed to obtain Bearer token: {e}")
+        raise ValueError(f"Cannot authenticate with Decision API: {e}")
+    
     ai = llm.LLM(
-        prompt=formatted_prompt,
-        endpoint=LLM_ENDPOINT,
-        modelid=LLM_MODEL_ID,
-        api_key=LLM_API_KEY
+        prompt=None,  # Decision mode doesn't use prompt
+        endpoint=None,  # Not used in decision mode
+        modelid=None,  # Not used in decision mode
+        api_key=None,  # Not used in decision mode
+        decision_mode=True,  # Use Decision-1.1 API
+        decision_endpoint=LLM_ENDPOINT,  # Decision endpoint from key vault
+        decision_access_token=access_token  # Bearer token from Azure Identity
     )
 
     # Create a unique row-level merge key
@@ -639,9 +688,8 @@ def main(args):
         output_file_path = os.path.join(args.output_data, "processed_inference_data.parquet")
         llm_results.to_parquet(output_file_path, index=False)
         logger.info(f"Data saved successfully at {output_file_path}!!!")
-    except Exception as e:
-        logger.error(f"Error : {e}")
-        traceback.print_exc()
+    except Exception:
+        logger.exception("Inference preprocessing failed")
         raise
 
 def parse_args():

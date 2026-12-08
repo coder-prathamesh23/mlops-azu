@@ -1,9 +1,9 @@
 $schema: https://azuremlschemas.azureedge.net/latest/commandComponent.schema.json
 
 name: evaluate_model
-version: 1.0.31
+version: 1.0.42
 type: command
-
+  
 inputs:
   model_input:
     type: uri_folder

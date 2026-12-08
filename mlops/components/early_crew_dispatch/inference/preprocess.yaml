@@ -1,6 +1,6 @@
 $schema: https://azuremlschemas.azureedge.net/latest/commandComponent.schema.json
 
-version: 1.0.57
+version: 1.0.67
 name: inference_preprocess
 type: command
 
