@@ -1,0 +1,5 @@
+$schema: https://azuremlschemas.azureedge.net/latest/batchEndpoint.schema.json
+
+name: ecd-batch-endpoint-prod
+description: Early crew dispatch batch endpoint
+auth_mode: aad_token

@@ -1,0 +1,49 @@
+$schema: https://azuremlschemas.azureedge.net/latest/commandComponent.schema.json
+
+name: evaluate_model
+version: 1.0.31
+type: command
+
+inputs:
+  model_input:
+    type: uri_folder
+  test_data:
+    type: uri_folder
+  model_name:
+    type: string
+    default: "Early Crew Dispatch"
+  model_type:
+    type: string
+    default: "XGBoost Classifier"
+  use_case:
+    type: string
+    default: "Early Crew Dispatch Prediction"
+  prediction_threshold:
+    type: number
+    default: 0.5
+  parameters:
+    type: string
+
+
+outputs:
+  evaluation_output:
+    type: uri_file
+  model_card_output:
+    type: uri_file
+
+code: ../../../src/early_crew_dispatch/train/
+
+environment: azureml:early_crew_dispatch-env@latest
+
+command: >
+  python evaluate.py
+  --run_id "ECD-Evaluate"
+  --model_path ${{inputs.model_input}}
+  --test_data_path ${{inputs.test_data}}
+  --output_evaluation_path ${{outputs.evaluation_output}}
+  --model_card_path ${{outputs.model_card_output}}
+  --model_name "${{inputs.model_name}}"
+  --model_type "${{inputs.model_type}}"
+  --use_case "${{inputs.use_case}}"
+  --prediction_threshold "${{inputs.prediction_threshold}}"
+  --parameters '${{inputs.parameters }}'

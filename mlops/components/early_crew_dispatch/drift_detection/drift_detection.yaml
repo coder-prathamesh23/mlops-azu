@@ -1,0 +1,25 @@
+$schema: https://azuremlschemas.azureedge.net/latest/commandComponent.schema.json
+
+version: 1.0.32
+name: drift_detection
+type: command
+
+inputs:
+  parameters:
+    type: string
+
+outputs:
+  drift_report:
+    type: uri_folder
+  drift_metrics:
+    type: uri_folder
+
+code: ../../../src/early_crew_dispatch/drift_detection/
+
+environment: azureml:early_crew_dispatch-env@latest
+
+command: >-
+  python drift_detection.py
+  --parameters '${{inputs.parameters}}'
+  --drift_report ${{outputs.drift_report}}
+  --drift_metrics ${{outputs.drift_metrics}}

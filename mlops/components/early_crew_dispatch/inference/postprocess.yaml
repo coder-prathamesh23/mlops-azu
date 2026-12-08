@@ -1,0 +1,32 @@
+$schema: https://azuremlschemas.azureedge.net/latest/commandComponent.schema.json
+
+version: 1.0.57
+name: inference_postprocess
+type: command
+
+inputs:
+  predictions:
+    type: uri_folder
+  skip_flag:
+    type: uri_folder    
+
+  parameters:
+    type: string
+
+
+outputs:
+  final_output:
+    type: uri_file
+
+code: ../../../src/early_crew_dispatch/inference/
+
+environment: azureml:early_crew_dispatch-env@latest
+
+command: >
+  python postprocess.py
+  --input_data_path ${{inputs.predictions}}
+  --skip_flag ${{inputs.skip_flag}}
+  --parameters '${{inputs.parameters}}'
+  --output_data_path ${{outputs.final_output}}
+
+  

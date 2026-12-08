@@ -1,0 +1,80 @@
+parameters:
+  - name: subscription_id
+    type: string
+  - name: resource_group
+    type: string
+  - name: workspace_name
+    type: string
+  - name: component_root
+    type: string
+  - name: env_name
+    type: string
+  - name: env_version
+    type: string
+  - name: env_path
+    type: string
+  - name: azure_service_connection
+    type: string
+
+
+steps:
+  # =========================================================
+  # INITIALIZE PYTHON & RUN DEPENDENCY INSTALL
+  # =========================================================
+  - task: UsePythonVersion@0
+    inputs:
+      versionSpec: '3.11'
+    displayName: "Set Global Engine to Python 3.11"
+
+  - script: |
+      python -m pip install --upgrade pip
+      pip install azure-ai-ml azure-identity pyyaml
+    displayName: "Install Core Python SDK Dependencies"
+
+
+  # =========================================================
+  # REGISTER ENVIRONMENT
+  # =========================================================
+  - task: AzureCLI@2
+    displayName: "Register AML Environment"
+    inputs:
+      azureSubscription: '${{ parameters.azure_service_connection }}'
+      addSpnToEnvironment: true
+      scriptType: 'bash'
+      scriptLocation: 'inlineScript'
+      inlineScript: |
+        set -e
+        export AZURE_CLIENT_ID="$servicePrincipalId"
+        export AZURE_CLIENT_SECRET="$servicePrincipalKey"
+        export AZURE_TENANT_ID="$tenantId"
+
+        python mlops/src/utils/register_environments.py \
+          --subscription_id "${{ parameters.subscription_id }}" \
+          --resource_group "${{ parameters.resource_group }}" \
+          --workspace "${{ parameters.workspace_name }}" \
+          --env_name "${{ parameters.env_name }}" \
+          --env_version "${{ parameters.env_version }}" \
+          --env_path "${{ parameters.env_path }}"
+
+
+  # =========================================================
+  # REGISTER COMPONENTS
+  # =========================================================
+  - task: AzureCLI@2
+    displayName: "Register AML Components"
+    inputs:
+      azureSubscription: '${{ parameters.azure_service_connection }}'
+      addSpnToEnvironment: true
+      scriptType: 'bash'
+      scriptLocation: 'inlineScript'
+      inlineScript: |
+        set -e
+        export AZURE_CLIENT_ID="$servicePrincipalId"
+        export AZURE_CLIENT_SECRET="$servicePrincipalKey"
+        export AZURE_TENANT_ID="$tenantId"
+
+        python mlops/src/utils/register_components.py \
+          --subscription_id "${{ parameters.subscription_id }}" \
+          --resource_group "${{ parameters.resource_group }}" \
+          --workspace "${{ parameters.workspace_name }}" \
+          --component_root "${{ parameters.component_root }}"

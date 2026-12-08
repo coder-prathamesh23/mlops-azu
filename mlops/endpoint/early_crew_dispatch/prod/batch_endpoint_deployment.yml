@@ -1,0 +1,15 @@
+$schema: https://azureedge.net
+name: ecd-batch-endpoint-deployment-v1
+endpoint_name: ecd-batch-endpoint-prod
+model: azureml://registries/central-ml-registry/models/early_crew_dispatch_model/versions/102
+compute: azureml:cpu-prod-dslz-westus3
+environment: azureml:early_crew_dispatch-env:5.13
+code_configuration:
+  code: ../../../src/utils
+  scoring_script: score.py
+resources:
+  instance_count: 1
+mini_batch_size: 10
+output_file_name: predictions.csv
+output_action: append_row
+max_concurrency_per_instance: 2

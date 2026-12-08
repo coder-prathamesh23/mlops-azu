@@ -1,0 +1,43 @@
+$schema: https://azuremlschemas.azureedge.net/latest/commandComponent.schema.json
+
+version: 1.0.57
+name: inference_score
+type: command
+
+inputs:
+  processed_data:
+    type: uri_folder
+  skip_flag:
+    type: uri_folder
+
+  subscription_id:
+    type: string
+  
+  resource_group:
+    type: string
+
+  workspace_name:
+    type: string
+  
+  parameters:
+    type: string
+
+
+outputs:
+  predictions:
+    type: uri_folder
+
+
+code: ../../../src/early_crew_dispatch/inference/
+
+environment: azureml:early_crew_dispatch-env@latest
+
+command: >
+  python score.py
+  --input_data ${{inputs.processed_data}}
+  --skip_flag ${{inputs.skip_flag}}
+  --subscription_id ${{inputs.subscription_id}}
+  --resource_group ${{inputs.resource_group}}
+  --workspace_name ${{inputs.workspace_name}}
+  --parameters '${{inputs.parameters}}'
+  --output_data ${{outputs.predictions}}

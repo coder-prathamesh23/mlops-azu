@@ -1,0 +1,22 @@
+$schema: https://azuremlschemas.azureedge.net/latest/commandComponent.schema.json
+
+name: train_model
+version: 1.0.31
+type: command
+
+inputs:
+  train_data:
+    type: uri_folder
+
+outputs:
+  model_output:
+    type: uri_folder
+
+code: ../../../src/early_crew_dispatch/train/
+
+environment: azureml:early_crew_dispatch-env@latest
+
+command: >
+  python train.py
+  --input_data_path ${{inputs.train_data}}/final_processed_result_output.csv
+  --output_dir_path ${{outputs.model_output}}

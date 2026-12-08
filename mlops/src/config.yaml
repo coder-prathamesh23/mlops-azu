@@ -1,0 +1,49 @@
+models:
+  early_crew_dispatch:
+    display_name: "Early Crew Dispatch"
+    mode: "on"
+    raw_data_asset: "azureml:ECD_data:1"
+    training:
+      components_version: 1.0.30
+      components:
+        preprocess:
+          name: prep_data
+        train:
+          name: train_model
+        evaluate:
+          name: evaluate_model
+        register:
+          name: register_model
+      parameters:
+        model_card_path: model_card.pdf
+        fabric_workspace_name: 20102ede-397e-4fc6-93f7-97a67b1893d0
+        fabric_write_lakehouse_name: 5a7dd588-835c-43e8-bc2d-e5f1d1062142        
+    inference:
+      components_version: 1.0.57
+      components:
+        preprocess:
+          name: inference_preprocess
+        score:
+          name: inference_score
+        postprocess:
+          name: inference_postprocess
+      parameters:
+        fabric_read_table_path: adms/adms_incident_records
+        fabric_table_name: incidents_predictions
+        fabric_table_path: adms/adms_incident_records
+        endpoint_name: ecd-batch-endpoint
+        deployment_name: ecd-batch-endpoint-deployment-v1    
+    observability:
+      components_version: 1.0.32
+      components:
+        drift_detection:
+          name: drift_detection
+        accuracy_drift:
+          name: accuracy_drift
+      parameters:
+        reference_data_location: early_crew_dispatch_model
+        registry_name: central-ml-registry
+        download_dir: ./model_artifacts
+        fabric_read_table_path: incidents_predictions
+        fabric_ground_truth_table_path: ground_truth
+        model_version: 102

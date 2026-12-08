@@ -1,0 +1,29 @@
+$schema: https://azuremlschemas.azureedge.net/latest/commandComponent.schema.json
+
+name: register_model
+version: 1.0.31
+type: command
+
+inputs:
+  model_path:
+    type: uri_folder
+  evaluation_output:
+    type: uri_file
+  registered_model_name:
+    type: string
+
+
+outputs:
+  model_info_output_path:
+    type: uri_file
+
+code: ../../../src/early_crew_dispatch/train/
+
+environment: azureml:early_crew_dispatch-env@latest
+
+command: >
+  python register.py
+  --model_path ${{inputs.model_path}}
+  --evaluation_output ${{inputs.evaluation_output}}
+  --output_path ${{outputs.model_info_output_path}}
+  --registered_model_name ${{inputs.registered_model_name}}

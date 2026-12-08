@@ -1,0 +1,57 @@
+$schema: https://azuremlschemas.azureedge.net/latest/commandComponent.schema.json
+
+name: prep_data
+version: 1.0.31
+type: command
+
+inputs:
+  raw_data:
+    type: uri_folder
+  
+  llm_chunk_size:
+    type: integer
+    default: 100
+  
+  llm_max_requests:
+    type: integer
+    default: 10
+
+  llm_openai_retries:
+    type: integer
+    default: 7
+
+  llm_temperature:
+    type: number
+    default: 0.0
+
+  llm_max_completion_tokens:
+    type: integer
+    default: 300
+
+  llm_top_p:
+    type: integer
+    default: 1
+  
+  llm_prompt_path:
+    type: string
+    default: llm_prompt.txt
+
+outputs:
+  processed_data:
+    type: uri_folder
+
+code: ../../../src/early_crew_dispatch/train/
+
+environment: azureml:early_crew_dispatch-env@latest
+
+command: >
+  python preprocess.py
+  --data_folder ${{inputs.raw_data}}
+  --output_data_path ${{outputs.processed_data}}/final_processed_result_output.csv
+  --llm_chunk_size ${{inputs.llm_chunk_size}}
+  --llm_max_requests ${{inputs.llm_max_requests}}
+  --llm_openai_retries ${{inputs.llm_openai_retries}}
+  --llm_temperature ${{inputs.llm_temperature}}
+  --llm_max_completion_tokens ${{inputs.llm_max_completion_tokens}}
+  --llm_top_p ${{inputs.llm_top_p}}
+  --llm_prompt_path ${{inputs.llm_prompt_path}}

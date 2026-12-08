@@ -1,0 +1,285 @@
+
+
+# Trigger to handle Continuous Integration (CI).
+trigger:
+  branches:
+    include:
+      - main
+      - pse-mlops-qa
+      - pse-mlops-dev
+
+
+# Trigger to handle Pull Request validation.
+pr:
+  branches:
+    include:
+      - main
+      - pse-mlops-qa
+      - pse-mlops-dev    
+
+parameters:
+- name: deployDev
+  displayName: "Deploy to DEV"
+  type: boolean
+  default: false
+
+- name: deployQA
+  displayName: "Deploy to QA"
+  type: boolean
+  default: false
+
+- name: deployProd
+  displayName: "Deploy to PROD"
+  type: boolean
+  default: false
+
+
+variables:
+- group: 'test-var-group'
+
+
+stages:
+# ============================================================
+# STAGE 1: BUILD (VALIDATION) - ALWAYS RUNS
+# ============================================================
+- stage: validation
+  displayName: 'Validation'
+  variables:
+  - group: test-var-group
+  jobs:
+  - job: security_scanning
+    displayName: 'GHAS Security Scanning'
+    timeoutInMinutes: 120
+    pool:
+      name: 'mdp-dev-dslz-westus3'
+    steps:
+    - checkout: self
+    # Dependency Scanning
+    - task: AdvancedSecurity-Dependency-Scanning@1
+      continueOnError: true
+      displayName: 'Advanced Security Dependency Scanning'
+
+    # Code Scanning (CodeQL Setup)
+    - task: AdvancedSecurity-Codeql-Init@1
+      continueOnError: true    
+      displayName: 'Advanced Security Initialize CodeQL'
+      inputs:
+        languages: 'python'
+        sourceFolder: '$(Build.SourcesDirectory)/mlops'
+
+    # Code Scanning (CodeQL Execution)
+    - task: AdvancedSecurity-Codeql-Analyze@1
+      continueOnError: true    
+      displayName: 'Advanced Security Perform CodeQL Analysis'
+
+    # Publish Advanced Security Results
+    - task: AdvancedSecurity-Publish@1
+      continueOnError: true    
+      displayName: 'Publish Advanced Security Results'
+
+
+# ===========================================================
+# STAGE 2: DEV
+# ============================================================
+- stage: dev
+  displayName: "Deploy Dev"
+  dependsOn: validation
+  condition: |
+    and(
+      succeeded(),
+      or(
+        eq(variables['Build.SourceBranch'], 'refs/heads/main'),
+        eq(variables['Build.SourceBranch'], 'refs/heads/pse-mlops-dev'),
+        eq(variables['Build.SourceBranch'], 'refs/heads/pse-mlops-qa'),        
+        and(
+          eq(variables['Build.Reason'], 'Manual'),
+          eq(${{ parameters.deployDev }}, true)
+        )
+      )
+    ) 
+
+  variables:
+  - group: test-var-group
+  jobs:
+  - deployment: deploy_dev
+    timeoutInMinutes: 120
+    environment: pse-mlops-env-dev
+    pool:
+      name: 'mdp-dev-dslz-westus3'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - checkout: self
+
+          - template: templates/register_assets.yml
+            parameters:
+              subscription_id: f956ebe7-509b-41be-8dc2-6310517151c1
+              resource_group: rg-core-dev-dslz-westus3
+              workspace_name: mlw-dev-dslz-westus3
+              component_root: mlops
+              env_name: early_crew_dispatch-env
+              env_version: 5.13
+              env_path: mlops/environment/early_crew_dispatch/environment.yml
+              azure_service_connection: pse-mlops-sc-dev
+
+          - template: templates/deploy_training_pipeline.yml
+            parameters:
+              subscription_id: f956ebe7-509b-41be-8dc2-6310517151c1
+              resource_group: rg-core-dev-dslz-westus3
+              workspace_name: mlw-dev-dslz-westus3
+              experiment_name: early_crew_dispatch_training
+              compute_name: "cpu-dev-dslz-westus3"
+              azure_service_connection: pse-mlops-sc-dev
+
+
+# ============================================================
+# STAGE 3: QA
+# ============================================================
+- stage: qa
+  displayName: "Deploy QA"
+  dependsOn: dev
+  condition: |
+    and(
+      succeeded(),
+      or(
+        eq(variables['Build.SourceBranch'], 'refs/heads/main'),
+        eq(variables['Build.SourceBranch'], 'refs/heads/pse-mlops-qa'),
+        and(
+          eq(variables['Build.Reason'], 'Manual'),
+          eq(${{ parameters.deployDev }}, true)
+        )
+      )
+    ) 
+
+  variables:
+  - group: test-var-group
+  jobs:
+  - deployment: deploy_qa
+    environment: pse-mlops-env-qa
+    pool:
+      name: 'mdp-qa-dslz-westus3'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - checkout: self
+
+          - template: templates/register_assets.yml
+            parameters:
+              subscription_id: 6b92cf8c-b6d5-49b0-9e4e-955730029fb4
+              resource_group: rg-core-qa-dslz-westus3
+              workspace_name: mlw-qa-dslz-westus3
+              component_root: mlops
+              env_name: early_crew_dispatch-env
+              env_version: 5.13
+              env_path: mlops/environment/early_crew_dispatch/environment.yml
+              azure_service_connection: pse-mlops-sc-qa
+
+
+          - template: templates/deploy_batch_endpoint.yml
+            parameters:
+              subscription_id: 6b92cf8c-b6d5-49b0-9e4e-955730029fb4
+              resource_group: rg-core-qa-dslz-westus3
+              workspace_name: mlw-qa-dslz-westus3
+              azure_service_connection: pse-mlops-sc-qa
+              endpoint_yaml_path: "mlops/endpoint/early_crew_dispatch/qa/batch_endpoint.yml"
+              deployment_yaml_path: "mlops/endpoint/early_crew_dispatch/qa/batch_endpoint_deployment.yml"
+
+
+          - template: templates/deploy_inference_pipeline.yml
+            parameters:
+              subscription_id: 6b92cf8c-b6d5-49b0-9e4e-955730029fb4
+              resource_group: rg-core-qa-dslz-westus3
+              workspace_name: mlw-qa-dslz-westus3
+              experiment_name: early_crew_dispatch_inference
+              compute_name: cpu-qa-dslz-westus3
+              azure_service_connection: pse-mlops-sc-qa
+
+
+          - template: templates/deploy_drift_detection_pipeline.yml
+            parameters:
+              subscription_id: 6b92cf8c-b6d5-49b0-9e4e-955730029fb4
+              resource_group: rg-core-qa-dslz-westus3
+              workspace_name: mlw-qa-dslz-westus3
+              experiment_name: early_crew_dispatch_data_drift
+              compute_name: cpu-qa-dslz-westus3
+              azure_service_connection: pse-mlops-sc-qa
+
+
+
+# ============================================================
+# STAGE 3: PROD
+# ============================================================
+- stage: prod
+  displayName: "Deploy PROD"
+  dependsOn: qa
+  condition: |
+    and(
+      succeeded(),
+      or(
+        eq(variables['Build.SourceBranch'], 'refs/heads/main'),
+        and(
+          eq(variables['Build.Reason'], 'Manual'),
+          eq(${{ parameters.deployDev }}, true)
+        )
+      )
+    ) 
+
+  variables:
+  - group: test-var-group
+  jobs:
+  - deployment: deploy_prod
+    timeoutInMinutes: 120
+    environment: pse-mlops-env-prod
+    pool:
+      name: 'mdp-prod-dslz-westus3'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - checkout: self
+
+          - template: templates/register_assets.yml
+            parameters:
+              subscription_id: f8c03143-1254-442a-b504-2aae5a9c3310
+              resource_group: rg-core-prod-dslz-westus3
+              workspace_name: mlw-prod-dslz-westus3
+              component_root: mlops
+              env_name: early_crew_dispatch-env
+              env_version: 5.13
+              env_path: mlops/environment/early_crew_dispatch/environment.yml
+              azure_service_connection: pse-mlops-sc_prod
+
+
+          - template: templates/deploy_batch_endpoint.yml
+            parameters:
+              subscription_id: f8c03143-1254-442a-b504-2aae5a9c3310
+              resource_group: rg-core-prod-dslz-westus3
+              workspace_name: mlw-prod-dslz-westus3
+              azure_service_connection: pse-mlops-sc_prod
+              endpoint_yaml_path: "mlops/endpoint/early_crew_dispatch/prod/batch_endpoint.yml"
+              deployment_yaml_path: "mlops/endpoint/early_crew_dispatch/prod/batch_endpoint_deployment.yml"
+
+
+          - template: templates/deploy_inference_pipeline.yml
+            parameters:
+              subscription_id: f8c03143-1254-442a-b504-2aae5a9c3310
+              resource_group: rg-core-prod-dslz-westus3
+              workspace_name: mlw-prod-dslz-westus3
+              experiment_name: early_crew_dispatch_inference
+              compute_name: cpu-prod-dslz-westus3
+              azure_service_connection: pse-mlops-sc_prod
+
+
+          - template: templates/deploy_drift_detection_pipeline.yml
+            parameters:
+              subscription_id: f8c03143-1254-442a-b504-2aae5a9c3310
+              resource_group: rg-core-prod-dslz-westus3
+              workspace_name: mlw-prod-dslz-westus3
+              experiment_name: early_crew_dispatch_data_drift
+              compute_name: cpu-prod-dslz-westus3
+              azure_service_connection: pse-mlops-sc_prod
+
+
+

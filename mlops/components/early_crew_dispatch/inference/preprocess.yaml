@@ -1,0 +1,25 @@
+$schema: https://azuremlschemas.azureedge.net/latest/commandComponent.schema.json
+
+version: 1.0.57
+name: inference_preprocess
+type: command
+
+inputs:
+  parameters:
+    type: string
+
+outputs:
+  processed_data:
+    type: uri_folder
+  skip_flag:
+    type: uri_folder
+
+code: ../../../src/early_crew_dispatch/inference/
+
+environment: azureml:early_crew_dispatch-env@latest
+
+command: >
+  python preprocess.py
+  --parameters '${{inputs.parameters}}'
+  --output_data ${{outputs.processed_data}}
+  --skip_flag ${{outputs.skip_flag}}
